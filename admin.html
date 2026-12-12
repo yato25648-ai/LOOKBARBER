@@ -420,6 +420,23 @@ let pickedBarberId = null;
 let currentBarber = null;
 let currentFilter = 'pendiente';
 let appointments = [];
+let agendaToken = null; // sesión segura del barbero (la base ya no deja tocar la agenda sin ella)
+const escH = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function rpcA(fn, args){
+  const { data, error } = await sb.rpc(fn, { p_token: agendaToken, ...args });
+  if(error){
+    if(/SESION/.test(error.message || '')){ alert('Tu sesión terminó. Vuelve a entrar con tu PIN.'); location.reload(); }
+    throw error;
+  }
+  return data;
+}
+async function diaAgenda(dateVal){
+  const [bloqueos, dia] = await Promise.all([
+    rpcA('lk_agenda_bloqueos', { p_fecha: dateVal }),
+    sb.rpc('lk_agenda_dia', { p_barber: currentBarber.id, p_fecha: dateVal }).then(r => { if(r.error) throw r.error; return r.data; })
+  ]);
+  return { blocks: bloqueos || [], reserved: (dia && dia.citas) || [] };
+}
 
 /* Render selector de barbero en login */
 const barberPick = document.getElementById('barberPick');
@@ -458,17 +475,17 @@ async function login(){
 
   msgEl.textContent = 'Verificando...';
   try{
-    const { data, error } = await sb.rpc('check_barber_pin', {
-      p_barber_id: pickedBarberId,
-      p_pin: pin
-    });
-
-    if(error || !data || data.length === 0){
-      msgEl.textContent = 'PIN incorrecto.';
+    const { data, error } = await sb.rpc('lk_agenda_login', { p_barber: pickedBarberId, p_pin: pin });
+    if(error) throw error;
+    if(!data || data.error){
+      msgEl.textContent = data && data.error === 'bloqueado'
+        ? 'Demasiados intentos. Espera unos minutos y vuelve a intentar.'
+        : 'PIN incorrecto.';
       return;
     }
-    currentBarber = data[0];
-    clubPin = pin;
+    agendaToken = data.token;
+    currentBarber = { id: data.id, name: data.name, phone: data.phone };
+    document.getElementById('pinInput').value = '';
     enterDashboard();
   }catch(err){
     console.error(err);
@@ -477,7 +494,7 @@ async function login(){
 }
 
 /* ====== CLUB LOOK (fidelización) dentro del panel ====== */
-let clubPin = null, clubListo = false;
+let clubListo = false;
 function showSection(sec){
   document.querySelectorAll('.sec-tab').forEach(t=>t.classList.toggle('active', t.dataset.s===sec));
   document.getElementById('agendaPane').style.display = sec==='agenda' ? '' : 'none';
@@ -490,7 +507,7 @@ async function openClub(){
   const msg = document.getElementById('clubMsg');
   msg.textContent = 'Abriendo el club...';
   try{
-    const { data, error } = await sb.rpc('lk_admin_login_barbero', { p_barber_id: currentBarber.id, p_pin: clubPin });
+    const { data, error } = await sb.rpc('lk_agenda_club', { p_token: agendaToken });
     if(error || !data) throw error || new Error('sin token');
     document.getElementById('clubFrame').src = 'https://legionestudio.com/lookbarber/panel/?emb=1#tk=' + encodeURIComponent(data.token) + '&b=' + encodeURIComponent(data.barbero);
     clubListo = true; msg.textContent = '';
@@ -511,9 +528,11 @@ function enterDashboard(){
 }
 
 document.getElementById('logoutBtn').addEventListener('click', ()=>{
+  if(agendaToken) sb.rpc('lk_agenda_salir', { p_token: agendaToken });
+  agendaToken = null;
   currentBarber = null;
   pickedBarberId = null;
-  clubPin = null; clubListo = false;
+  clubListo = false;
   document.getElementById('clubFrame').src = 'about:blank';
   showSection('agenda');
   document.getElementById('pinInput').value = '';
@@ -545,15 +564,7 @@ async function loadAppointments(){
     const PAGE = 1000;
     let all = [];
     for(let from = 0; ; from += PAGE){
-      const { data, error } = await sb
-        .from('appointments')
-        .select('*')
-        .eq('barber_id', currentBarber.id)
-        .order('appt_date', { ascending: true })
-        .order('appt_time', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, from + PAGE - 1);
-      if(error) throw error;
+      const data = await rpcA('lk_agenda_citas', { p_desde: from });
       all = all.concat(data || []);
       if(!data || data.length < PAGE) break;
     }
@@ -621,8 +632,8 @@ function renderReminders(){
     card.className = 'reminder-card';
     card.innerHTML = `
       <div class="reminder-info">
-        <b>${a.client_name}</b>
-        <span>${formatTime12(a.appt_time)} ${a.service ? '· '+a.service : ''}</span>
+        <b>${escH(a.client_name)}</b>
+        <span>${formatTime12(a.appt_time)} ${a.service ? '· '+escH(a.service) : ''}</span>
       </div>
       <button class="reminder-btn" id="remBtn-${a.id}">📲 Enviar recordatorio</button>
     `;
@@ -682,8 +693,8 @@ function renderList(){
 
     card.innerHTML = `
       <div class="appt-info">
-        <div class="appt-client">${a.client_name}</div>
-        <div class="appt-meta">${dateFmt} · ${formatTime12(a.appt_time)} ${a.service ? '· '+a.service : ''} ${a.client_phone ? '· '+a.client_phone : ''}</div>
+        <div class="appt-client">${escH(a.client_name)}</div>
+        <div class="appt-meta">${dateFmt} · ${formatTime12(a.appt_time)} ${a.service ? '· '+escH(a.service) : ''} ${a.client_phone ? '· '+escH(a.client_phone) : ''}</div>
       </div>
       <div class="appt-actions">
         ${a.status==='pendiente' ? `<span class="status-badge status-pendiente">Pendiente</span>` : ''}
@@ -737,7 +748,7 @@ function notifyDelay(id, minutes){
 async function deleteAppt(id){
   if(!confirm('¿Eliminar este turno del historial? Esta acción no se puede deshacer.')) return;
   try{
-    await sb.from('appointments').delete().eq('id', id);
+    await rpcA('lk_agenda_cita', { p_id: id, p_accion: 'borrar' });
     await loadAppointments();
   }catch(err){
     console.error(err);
@@ -752,7 +763,7 @@ document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{
   }
   if(!confirm(`¿Vaciar TODO tu historial? Se van a borrar los ${appointments.length} turnos (pendientes, completados y cancelados). Esta acción no se puede deshacer.`)) return;
   try{
-    await sb.from('appointments').delete().eq('barber_id', currentBarber.id);
+    await rpcA('lk_agenda_vaciar', {});
     await loadAppointments();
   }catch(err){
     console.error(err);
@@ -779,7 +790,7 @@ document.getElementById('completeTodayBtn').addEventListener('click', async ()=>
 
   try{
     await Promise.all(vencidos.map(a=>
-      sb.from('appointments').update({ status:'completado', amount: CUT_PRICE[a.service] || 0 }).eq('id', a.id)
+      rpcA('lk_agenda_cita', { p_id: a.id, p_accion: 'completar', p_monto: CUT_PRICE[a.service] || 0 })
     ));
     await loadAppointments();
   }catch(err){
@@ -792,7 +803,7 @@ async function completeAppt(id){
   const amtInput = document.getElementById('amt-'+id);
   const amount = amtInput ? Number(amtInput.value || 0) : 0;
   try{
-    await sb.from('appointments').update({ status:'completado', amount }).eq('id', id);
+    await rpcA('lk_agenda_cita', { p_id: id, p_accion: 'completar', p_monto: amount });
     await loadAppointments();
   }catch(err){
     console.error(err);
@@ -802,7 +813,7 @@ async function completeAppt(id){
 
 async function cancelAppt(id){
   try{
-    await sb.from('appointments').update({ status:'cancelado' }).eq('id', id);
+    await rpcA('lk_agenda_cita', { p_id: id, p_accion: 'cancelar' });
     await loadAppointments();
   }catch(err){
     console.error(err);
@@ -912,12 +923,7 @@ async function loadAvailability(){
   }
 
   try{
-    const [{ data: blocks, error: e1 }, { data: reserved, error: e2 }] = await Promise.all([
-      sb.from('blocked_times').select('*').eq('barber_id', currentBarber.id).eq('block_date', dateVal),
-      sb.from('appointments').select('appt_time,service').eq('barber_id', currentBarber.id).eq('appt_date', dateVal).neq('status','cancelado')
-    ]);
-    if(e1) throw e1;
-    if(e2) throw e2;
+    const { blocks, reserved } = await diaAgenda(dateVal);
 
     (blocks || []).forEach(b=>{
       if(b.all_day) currentDayBlockedAllDay = true;
@@ -978,9 +984,7 @@ function renderAvailability(){
 async function blockSlot(slot){
   const dateVal = availDateInput.value;
   try{
-    await sb.from('blocked_times').insert({
-      barber_id: currentBarber.id, block_date: dateVal, all_day: false, time_slot: slot
-    });
+    await rpcA('lk_agenda_bloquear', { p_fecha: dateVal, p_horas: [slot], p_todo_dia: false });
     await loadAvailability();
   }catch(err){
     console.error(err);
@@ -991,8 +995,7 @@ async function blockSlot(slot){
 async function unblockSlot(slot){
   const dateVal = availDateInput.value;
   try{
-    await sb.from('blocked_times').delete()
-      .eq('barber_id', currentBarber.id).eq('block_date', dateVal).eq('time_slot', slot);
+    await rpcA('lk_agenda_liberar', { p_fecha: dateVal, p_hora: slot, p_todo_dia: false });
     await loadAvailability();
   }catch(err){
     console.error(err);
@@ -1004,15 +1007,10 @@ async function toggleFullDayBlock(){
   const dateVal = availDateInput.value;
   try{
     if(currentDayBlockedAllDay){
-      await sb.from('blocked_times').delete()
-        .eq('barber_id', currentBarber.id).eq('block_date', dateVal).eq('all_day', true);
+      await rpcA('lk_agenda_liberar', { p_fecha: dateVal, p_hora: null, p_todo_dia: true });
     } else {
       // Limpia bloqueos sueltos redundantes de ese día y bloquea el día completo
-      await sb.from('blocked_times').delete()
-        .eq('barber_id', currentBarber.id).eq('block_date', dateVal);
-      await sb.from('blocked_times').insert({
-        barber_id: currentBarber.id, block_date: dateVal, all_day: true, time_slot: null
-      });
+      await rpcA('lk_agenda_bloquear', { p_fecha: dateVal, p_horas: null, p_todo_dia: true });
     }
     await loadAvailability();
   }catch(err){
@@ -1043,10 +1041,7 @@ async function blockRange(){
   }
 
   try{
-    const rows = slotsToBlock.map(slot => ({
-      barber_id: currentBarber.id, block_date: dateVal, all_day: false, time_slot: slot
-    }));
-    await sb.from('blocked_times').insert(rows);
+    await rpcA('lk_agenda_bloquear', { p_fecha: dateVal, p_horas: slotsToBlock, p_todo_dia: false });
     await loadAvailability();
   }catch(err){
     console.error(err);
@@ -1119,12 +1114,7 @@ async function refreshWalkinTimes(){
   const neededBlocks = blocksForCut(walkinService.value);
 
   try{
-    const [{ data: blocks, error: e1 }, { data: reserved, error: e2 }] = await Promise.all([
-      sb.from('blocked_times').select('*').eq('barber_id', currentBarber.id).eq('block_date', dateVal),
-      sb.from('appointments').select('appt_time,service').eq('barber_id', currentBarber.id).eq('appt_date', dateVal).neq('status','cancelado')
-    ]);
-    if(e1) throw e1;
-    if(e2) throw e2;
+    const { blocks, reserved } = await diaAgenda(dateVal);
 
     if((blocks || []).some(b=>b.all_day)){
       walkinTime.innerHTML = '<option value="">Día bloqueado — elige otra fecha</option>';
@@ -1184,12 +1174,7 @@ async function submitWalkin(){
     const mySpan = new Set();
     for(let k=0;k<neededBlocks;k++) mySpan.add(startIdx+k);
 
-    const [{ data: blocks, error: e1 }, { data: existing, error: e2 }] = await Promise.all([
-      sb.from('blocked_times').select('*').eq('barber_id', currentBarber.id).eq('block_date', dateVal),
-      sb.from('appointments').select('appt_time,service').eq('barber_id', currentBarber.id).eq('appt_date', dateVal).neq('status','cancelado')
-    ]);
-    if(e1) throw e1;
-    if(e2) throw e2;
+    const { blocks, reserved: existing } = await diaAgenda(dateVal);
 
     let conflict = (blocks || []).some(b=>b.all_day);
     if(!conflict){
@@ -1213,16 +1198,12 @@ async function submitWalkin(){
       return;
     }
 
-    await sb.from('appointments').insert({
-      barber_id: currentBarber.id,
-      barber_name: currentBarber.name,
-      client_name: name,
-      client_phone: phone || null,
-      service: service || null,
-      appt_date: dateVal,
-      appt_time: timeVal,
-      status: 'pendiente'
-    });
+    try{
+      await rpcA('lk_agenda_crear', { p_nombre: name, p_tel: phone || null, p_servicio: service || null, p_fecha: dateVal, p_hora: timeVal });
+    }catch(e){
+      if(/OCUPADO/.test(e.message || '')){ walkinMsg.textContent = 'Ese horario ya no está disponible, elige otro.'; await refreshWalkinTimes(); return; }
+      throw e;
+    }
 
     walkinName.value = '';
     walkinPhone.value = '';
